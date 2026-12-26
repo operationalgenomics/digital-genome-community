@@ -167,7 +167,9 @@ fn test_b2_nao_agencia_absoluta() {
     assert_eq!(output.dna_fingerprint, output2.dna_fingerprint);
 }
 
-/// B.3: Veto Absoluto - Any M=0 results in CP=0
+/// B.3: Veto Absoluto - Any deliberative M=0 results in CP=0.
+/// The Meristic motor is consultative (book, F47 and Prop. 7.1): M_M = 0 lowers CP
+/// to (1 − ρ) × CP_del and does not veto.
 #[test]
 fn test_b3_veto_absoluto() {
     use CraftPerformance;
@@ -176,7 +178,7 @@ fn test_b3_veto_absoluto() {
     let result = CraftPerformance::calculate(0.5, 0.5, 0.5, 0.5);
     assert!(matches!(result, CpResult::Valid { .. }));
     
-    // Veto cases - any zero causes veto
+    // Veto cases - any deliberative zero causes veto
     let veto_p = CraftPerformance::calculate(0.0, 0.5, 0.5, 0.5);
     assert!(matches!(veto_p, CpResult::Vetoed { .. }));
     
@@ -186,8 +188,8 @@ fn test_b3_veto_absoluto() {
     let veto_c = CraftPerformance::calculate(0.5, 0.5, 0.0, 0.5);
     assert!(matches!(veto_c, CpResult::Vetoed { .. }));
     
-    let veto_m = CraftPerformance::calculate(0.5, 0.5, 0.5, 0.0);
-    assert!(matches!(veto_m, CpResult::Vetoed { .. }));
+    let no_veto_m = CraftPerformance::calculate(0.5, 0.5, 0.5, 0.0);
+    assert!(matches!(no_veto_m, CpResult::Valid { value, .. } if (value - 0.85 * 0.125).abs() < 1e-12));
 }
 
 /// B.4: Descoberta Antes de Classificação - Observe first, categorize later
@@ -302,7 +304,7 @@ fn test_lei_af10_07_motor_order() {
 // AF-10.5: CP FORMULA VALIDATION
 // =============================================================================
 
-/// AF-10.5: CP = M_P × M_N × M_C × M_M
+/// AF-10.5: CP(h) = CP_del × ((1 − ρ) + ρ M_M), CP_del = M_P × M_C × M_N (book, Defs. 1.10 and 1.11)
 #[test]
 fn test_af10_5_cp_formula() {
     use CraftPerformance;
@@ -315,14 +317,14 @@ fn test_af10_5_cp_formula() {
     let result = CraftPerformance::calculate(m_p, m_n, m_c, m_m);
     
     if let CpResult::Valid { value, .. } = result {
-        let expected = m_p * m_n * m_c * m_m;
+        let expected = m_p * m_n * m_c * ((1.0 - 0.15) + 0.15 * m_m);
         assert!((value - expected).abs() < 1e-9);
     } else {
         panic!("Expected valid CP result");
     }
 }
 
-/// AF-10.5: CP compression property (CP ≤ min(motors))
+/// AF-10.5: CP compression property (CP ≤ CP_del ≤ min of the deliberative motors)
 #[test]
 fn test_af10_5_cp_compression() {
     use CraftPerformance;
@@ -336,7 +338,8 @@ fn test_af10_5_cp_compression() {
         let result = CraftPerformance::calculate(m_p, m_n, m_c, m_m);
         
         if let CpResult::Valid { value, .. } = result {
-            let min_motor = m_p.min(m_n).min(m_c).min(m_m);
+            let min_motor = m_p.min(m_n).min(m_c);
+            assert!(value <= m_p * m_n * m_c + 1e-12);
             assert!(value <= min_motor + 1e-10);
         }
     }

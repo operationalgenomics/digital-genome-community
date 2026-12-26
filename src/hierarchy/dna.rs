@@ -74,9 +74,10 @@ pub struct GoldenDna {
     /// The sequence of actions that form this DNA.
     pub action_sequence: ActionSequence,
 
-    /// Craft Performance score: CP = M_P × M_C × M_N × M_M
+    /// Craft Performance score (book, Defs. 1.10 and 1.11):
+    /// CP = M_P × M_C × M_N × ((1 − ρ) + ρ M_M), with ρ = RHO_DEFAULT.
     /// Range: [0.0, 1.0]
-    /// CP = 0 triggers absolute veto.
+    /// CP = 0 means a deliberative motor vetoed; M_M alone never vetoes.
     pub craft_performance: f64,
 
     /// Individual motor scores for transparency.
@@ -117,36 +118,30 @@ impl MotorScores {
         }
     }
 
-    /// Calculates Craft Performance using the non-compensatory formula.
-    /// CP = M_P × M_N × M_C × M_M
+    /// Calculates Craft Performance as the book defines it (Defs. 1.10 and 1.11):
+    /// CP = CP_del × ((1 − ρ) + ρ M_M), with CP_del = M_P × M_C × M_N and
+    /// ρ = RHO_DEFAULT. Delegates to `CraftPerformance`, so the DNA path and
+    /// the cognitive cycle use the same formula.
     ///
     /// # Zero Ontológico (v0.8.5)
-    /// Se qualquer motor = 0.0, CP é zero (veto absoluto).
+    /// A deliberative motor at exactly 0.0 vetoes (CP = 0). The Meristic motor
+    /// is consultative: M_M = 0 lowers CP to (1 − ρ) × CP_del and does not veto.
+    /// Invalid scores (NaN, infinite, outside [0, 1]) give 0.0.
     pub fn calculate_cp(&self) -> f64 {
-        // Check for veto before calculation
-        if self.has_veto() {
-            return 0.0;
-        }
-        
-        let cp = self.praxeological * self.nash * self.chaotic * self.meristic;
-        
-        // Zero ontológico: CP = 0.0 dispara veto
-        if cp == 0.0 {
-            return 0.0;
-        }
-        
-        cp.clamp(0.0, 1.0)
+        crate::math::craft::CraftPerformance::calculate_value(
+            self.praxeological,
+            self.nash,
+            self.chaotic,
+            self.meristic,
+        )
     }
 
-    /// Checks if any motor triggered a veto (score = 0.0).
-    /// 
+    /// Checks if a deliberative motor triggered a veto (score = 0.0).
+    ///
     /// # Zero Ontológico (v0.8.5)
-    /// Score EXATAMENTE 0.0 dispara veto absoluto.
+    /// Score EXATAMENTE 0.0 dispara veto absoluto, only for M_P, M_N and M_C.
     pub fn has_veto(&self) -> bool {
-        self.praxeological == 0.0
-            || self.nash == 0.0
-            || self.chaotic == 0.0
-            || self.meristic == 0.0
+        self.praxeological == 0.0 || self.nash == 0.0 || self.chaotic == 0.0
     }
 }
 
@@ -224,5 +219,53 @@ impl Codon {
     /// Creates a new codon.
     pub fn new(id: String, embedding: Vec<f64>, tags: Vec<String>) -> Self {
         Self { id, embedding, tags }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::craft::RHO_DEFAULT;
+
+    #[test]
+    fn test_cp_follows_defs_1_10_and_1_11() {
+        let s = MotorScores::new(0.9, 0.8, 0.7, 0.5);
+        let expected = 0.9 * 0.8 * 0.7 * ((1.0 - RHO_DEFAULT) + RHO_DEFAULT * 0.5);
+        assert!((s.calculate_cp() - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_meristic_zero_does_not_veto() {
+        let s = MotorScores::new(0.9, 0.8, 0.7, 0.0);
+        assert!(!s.has_veto());
+        assert!((s.calculate_cp() - (1.0 - RHO_DEFAULT) * 0.9 * 0.8 * 0.7).abs() < 1e-12);
+        let dna = GoldenDna::primordial(ActionSequence::new(), s);
+        assert!(!dna.is_vetoed());
+    }
+
+    #[test]
+    fn test_deliberative_zero_vetoes() {
+        for s in [
+            MotorScores::new(0.0, 0.8, 0.7, 1.0),
+            MotorScores::new(0.9, 0.0, 0.7, 1.0),
+            MotorScores::new(0.9, 0.8, 0.0, 1.0),
+        ] {
+            assert!(s.has_veto());
+            assert_eq!(s.calculate_cp(), 0.0);
+            assert!(GoldenDna::primordial(ActionSequence::new(), s).is_vetoed());
+        }
+    }
+
+    #[test]
+    fn test_same_cp_as_the_cognitive_cycle() {
+        let s = MotorScores::new(0.6, 0.75, 0.9, 0.3);
+        let cycle = crate::math::craft::CraftPerformance::calculate_value(0.6, 0.75, 0.9, 0.3);
+        assert_eq!(s.calculate_cp(), cycle);
+    }
+
+    #[test]
+    fn test_invalid_score_gives_zero() {
+        assert_eq!(MotorScores::new(f64::NAN, 0.8, 0.7, 1.0).calculate_cp(), 0.0);
+        assert_eq!(MotorScores::new(0.9, 1.5, 0.7, 1.0).calculate_cp(), 0.0);
     }
 }

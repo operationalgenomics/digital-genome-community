@@ -152,7 +152,7 @@ pub struct MeristicOutput {
     /// Non-binding proposals (appendix).
     pub proposals: Vec<MeristicProposal>,
 
-    /// Final motor score: M_M = blend of novelty and coherence.
+    /// Final motor score: M_M = novelty × coherence (book, Cap. 7.5).
     pub score: f64,
 
     /// Whether the final score was clamped to [0, 1].
@@ -259,11 +259,11 @@ impl MeristicMotor {
             .map(|h| Self::cosine_similarity(current, h))
             .fold(f64::NEG_INFINITY, f64::max);
 
-        // Map similarity [-1, 1] to novelty [0, 1]
+        // Novelty with the clipped similarity (book, F46 with F15 corrected):
+        // μ_nov = 1 − max(0, max_sim) ∈ [0, 1]
         // similarity = 1 → novelty = 0 (identical)
-        // similarity = -1 → novelty = 1 (opposite)
-        // similarity = 0 → novelty = 0.5 (orthogonal)
-        (1.0 - max_similarity) / 2.0
+        // similarity ≤ 0 → novelty = 1 (orthogonal or opposite)
+        1.0 - max_similarity.max(0.0)
     }
 
     /// Calculates coherence potential based on domain characteristics.
@@ -297,10 +297,9 @@ impl MeristicMotor {
             return ratio;
         }
 
-        // Same dimension - use cosine similarity
+        // Same dimension - use cosine similarity, clipped to [0, 1] (book, F15 corrected)
         let similarity = Self::cosine_similarity(current, &target);
-        // Map to [0, 1]
-        (similarity + 1.0) / 2.0
+        similarity.max(0.0)
     }
 
     /// Explores possibility space using fractal-inspired iteration.
@@ -360,13 +359,15 @@ impl MeristicMotor {
 
     /// Calculates the final M_M score.
     ///
-    /// Formula: M_M = (1 - w) × coherence + w × novelty
-    /// where w is the novelty weight.
-    fn calculate_score(novelty: f64, coherence: f64, coverage: f64, weight: f64) -> f64 {
-        let base_score = (1.0 - weight) * coherence + weight * novelty;
-
-        // Modulate by coverage (higher coverage = higher confidence)
-        base_score * (0.5 + 0.5 * coverage)
+    /// Book, Cap. 7.5 (F45 corrected): M_M is the product of its subscores,
+    /// μ_nov × μ_coh × μ_util. The Community motor computes novelty and
+    /// coherence; utility needs the expected ΔCP of the hypothesis, which is
+    /// not available here, so it enters as 1. No weight between novelty and
+    /// coherence: the book gives none. `novelty_weight` is still validated and
+    /// reported for compatibility, but it does not change the score. Coverage
+    /// is reported and does not enter the score either.
+    fn calculate_score(novelty: f64, coherence: f64, _coverage: f64, _weight: f64) -> f64 {
+        novelty.max(0.0) * coherence.max(0.0)
     }
 }
 
@@ -643,26 +644,66 @@ mod tests {
     }
 
     #[test]
-    fn test_novelty_weight_effect() {
+    fn test_score_is_product_of_subscores() {
         let motor = MeristicMotor::new();
 
+        // Coherence with the domain is cos 45° ≈ 0.707, novelty against an
+        // orthogonal history is 1: M_M = 1 × 0.707 (book, Cap. 7.5, F45 corrected).
+        let mut domain = BTreeMap::new();
+        domain.insert("a".to_string(), 1.0);
+        domain.insert("b".to_string(), 1.0);
         let base_input = MeristicInput {
             current_embedding: vec![1.0, 0.0],
             historical_embeddings: vec![vec![0.0, 1.0]], // Orthogonal
-            domain_characteristics: None,
+            domain_characteristics: Some(domain),
             exploration_depth: 3,
             novelty_weight: 0.0,
         };
 
-        let mut high_novelty_input = base_input.clone();
-        high_novelty_input.novelty_weight = 1.0;
+        let mut other_weight = base_input.clone();
+        other_weight.novelty_weight = 1.0;
 
-        let output_low = motor.evaluate(&base_input);
-        let output_high = motor.evaluate(&high_novelty_input);
+        let out_a = motor.evaluate(&base_input);
+        let out_b = motor.evaluate(&other_weight);
 
-        // Different weights should produce different scores
-        assert!((output_low.score - output_high.score).abs() > 0.01);
-        assert!(!output_low.novelty_weight_adjusted);
-        assert!(!output_high.novelty_weight_adjusted);
+        let expected = out_a.novelty_score * out_a.coherence_potential;
+        assert!((out_a.score - expected).abs() < 1e-12);
+        assert!((out_a.score - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-9);
+        // The weight has no role in the score.
+        assert!((out_a.score - out_b.score).abs() < 1e-12);
+        assert!(!out_a.novelty_weight_adjusted);
+        assert!(!out_b.novelty_weight_adjusted);
+    }
+
+    #[test]
+    fn test_novelty_follows_the_book() {
+        // Book, F46: μ_nov = 1 − max(0, cos); orthogonal history gives 1, the same vector 0.
+        let motor = MeristicMotor::new();
+        let mk = |h: Vec<f64>| MeristicInput {
+            current_embedding: vec![1.0, 0.0],
+            historical_embeddings: vec![h],
+            domain_characteristics: None,
+            exploration_depth: 3,
+            novelty_weight: 0.5,
+        };
+        assert!((motor.evaluate(&mk(vec![0.0, 1.0])).novelty_score - 1.0).abs() < 1e-12);
+        assert!((motor.evaluate(&mk(vec![-1.0, 0.0])).novelty_score - 1.0).abs() < 1e-12);
+        assert!(motor.evaluate(&mk(vec![3.0, 0.0])).novelty_score.abs() < 1e-12);
+        // cos = 0.6 gives novelty 0.4
+        assert!((motor.evaluate(&mk(vec![0.6, 0.8])).novelty_score - 0.4).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_score_is_not_compensatory() {
+        // Zero novelty cannot be bought back by full coherence (book, Teor. 2.5).
+        let motor = MeristicMotor::new();
+        let input = MeristicInput {
+            current_embedding: vec![1.0, 0.0],
+            historical_embeddings: vec![vec![1.0, 0.0]],
+            domain_characteristics: None,
+            exploration_depth: 3,
+            novelty_weight: 0.5,
+        };
+        assert!(motor.evaluate(&input).score.abs() < 1e-12);
     }
 }
