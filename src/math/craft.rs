@@ -5,9 +5,12 @@
 //! Author: Carlos Eduardo Favini
 //! Date: 2025-01-02
 //! Version: 1.2.0
-//! Description: The canonical Craft Performance (CP) formula.
-//!              CP = M_P × M_N × M_C × M_M
-//!              Implements the non-compensatory principle with absolute veto.
+//! Description: The Craft Performance (CP) formula, aligned with the book
+//!              "O Genoma Digital: fundamentos matemáticos" (Defs. 1.10 and 1.11):
+//!              CP_del = M_P × M_C × M_N           (deliberative, absolute veto)
+//!              CP(h)  = CP_del × ((1 − ρ) + ρ M_M) (Meristic is consultative)
+//!              Implements the non-compensatory principle with absolute veto
+//!              for the three deliberative motors.
 //! Layer: Community
 //! Dependencies: motors
 //! Affected Components: hierarchy/dna, selection
@@ -19,7 +22,7 @@
 //! "Zero é estado ontológico, não numérico. Qualquer mecanismo de threshold é rejeitado."
 //!
 //! Regra Constitucional:
-//! ∀i ∈ {P, C, N, M}: M_i = 0 ⟹ CP = 0
+//! ∀i ∈ {P, C, N}: M_i = 0 ⟹ CP = 0   (M_M is consultative: book, F47)
 //!
 //! Implementação:
 //! - Motor com score EXATAMENTE 0.0 dispara veto absoluto
@@ -37,6 +40,7 @@
 //! 2025-01-02 - Carlos Eduardo Favini - Canonical veto threshold
 //! 2025-01-02 - Carlos Eduardo Favini - Added was_clamped signaling (v0.2.0)
 //! 2025-01-02 - Carlos Eduardo Favini - Formal VETO_THRESHOLD documentation (v0.2.0)
+//! 2026-12-26 - Aligned with the book: Defs. 1.10/1.11, consultative M_M, G₃ decision
 //! --------------------------
 
 use serde::{Deserialize, Serialize};
@@ -53,6 +57,27 @@ use serde::{Deserialize, Serialize};
 /// Esta constante é mantida apenas para compatibilidade com código legado.
 /// Novo código deve comparar diretamente com `== 0.0`.
 pub const VETO_THRESHOLD: f64 = 0.0;
+
+/// Default weight ρ of the consultative Meristic motor in CP(h) (book, Cap. 7.5:
+/// 15% as the working value, 30% as the maximum).
+pub const RHO_DEFAULT: f64 = 0.15;
+
+/// G₃ threshold for approval (book, Prop. 2.6, proposed default).
+pub const G3_APPROVE: f64 = 0.85;
+
+/// G₃ threshold below which the action is rejected (book, Prop. 2.6, proposed default).
+pub const G3_REVIEW: f64 = 0.60;
+
+/// Decision taken from CP_del on the G₃ scale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Decision {
+    /// G₃ ≥ 0.85.
+    Approve,
+    /// 0.60 ≤ G₃ < 0.85.
+    Review,
+    /// G₃ < 0.60.
+    Reject,
+}
 
 /// Craft Performance (CP) calculator.
 ///
@@ -156,6 +181,23 @@ impl CraftPerformance {
     /// # Returns
     /// CpResult indicating valid CP, veto, or invalid input.
     pub fn calculate(m_p: f64, m_n: f64, m_c: f64, m_m: f64) -> CpResult {
+        Self::calculate_with_rho(m_p, m_n, m_c, m_m, RHO_DEFAULT)
+    }
+
+    /// Deliberative CP (Def. 1.10 of the book): CP_del = M_P × M_C × M_N.
+    ///
+    /// The three deliberative motors keep the absolute veto: any of them at
+    /// exactly 0.0 makes CP_del = 0.0.
+    pub fn deliberative(m_p: f64, m_n: f64, m_c: f64) -> f64 {
+        m_p * m_c * m_n
+    }
+
+    /// CP with the consultative Meristic motor (Def. 1.11 of the book):
+    /// CP(h) = CP_del × ((1 − ρ) + ρ × M_M), with ρ ∈ [0, 1].
+    ///
+    /// M_M = 0 does not veto: it lowers CP to (1 − ρ) × CP_del (Prop. 7.1).
+    /// ρ outside [0, 1] or NaN returns `Invalid`.
+    pub fn calculate_with_rho(m_p: f64, m_n: f64, m_c: f64, m_m: f64, rho: f64) -> CpResult {
         // Validate all inputs
         let validated = [
             (Self::validate_score(m_p), VetoCause::Praxeological),
@@ -173,23 +215,22 @@ impl CraftPerformance {
                 };
             }
         }
+        if let Err(reason) = Self::validate_score(rho) {
+            return CpResult::Invalid { reason, source: Some(VetoCause::Meristic) };
+        }
 
-        // Check for individual vetoes (zero ontológico: == 0.0)
-        let vetoed_motors: Vec<VetoCause> = validated
+        // Individual vetoes come only from the deliberative motors (zero ontológico: == 0.0).
+        // The Meristic motor is consultative (F47, Prop. 7.1) and never vetoes.
+        let vetoed_motors: Vec<VetoCause> = validated[..3]
             .iter()
-            .filter_map(|(result, cause)| {
-                if let Ok(score) = result {
-                    // Zero ontológico: score EXATAMENTE 0.0 dispara veto
-                    if *score == 0.0 {
-                        Some(*cause)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+            .filter_map(|(result, cause)| match result {
+                Ok(score) if *score == 0.0 => Some(*cause),
+                _ => None,
             })
             .collect();
+
+        let cp_del = Self::deliberative(m_p, m_n, m_c);
+        let cp = cp_del * ((1.0 - rho) + rho * m_m);
 
         if !vetoed_motors.is_empty() {
             let cause = if vetoed_motors.len() == 1 {
@@ -197,13 +238,8 @@ impl CraftPerformance {
             } else {
                 VetoCause::Multiple
             };
-            
-            let value = m_p * m_n * m_c * m_m;
-            return CpResult::Vetoed { value, cause };
+            return CpResult::Vetoed { value: cp, cause };
         }
-
-        // Calculate CP
-        let cp = m_p * m_n * m_c * m_m;
 
         // Zero ontológico: CP EXATAMENTE 0.0 dispara veto
         if cp == 0.0 {
@@ -221,6 +257,20 @@ impl CraftPerformance {
             value: final_cp,
             was_clamped: needs_clamping,
             unclamped_value: if needs_clamping { Some(cp) } else { None },
+        }
+    }
+
+    /// Approval decision on the scale of the three deliberative motors
+    /// (Prop. 2.6 of the book, proposed default): G₃ = CP_del^(1/3).
+    /// G₃ ≥ 0.85 approves, 0.60 ≤ G₃ < 0.85 goes to review, below rejects.
+    pub fn decide(cp_del: f64) -> Decision {
+        let g3 = cp_del.max(0.0).cbrt();
+        if g3 >= G3_APPROVE {
+            Decision::Approve
+        } else if g3 >= G3_REVIEW {
+            Decision::Review
+        } else {
+            Decision::Reject
         }
     }
 
@@ -248,15 +298,17 @@ impl CraftPerformance {
     /// 
     /// # Zero Ontológico (v0.8.5)
     /// Score EXATAMENTE 0.0 dispara veto absoluto.
-    pub fn has_veto(m_p: f64, m_n: f64, m_c: f64, m_m: f64) -> bool {
-        m_p == 0.0 || m_n == 0.0 || m_c == 0.0 || m_m == 0.0
+    /// The Meristic motor is consultative (book, F47) and is not a veto source;
+    /// `m_m` is kept in the signature for compatibility.
+    pub fn has_veto(m_p: f64, m_n: f64, m_c: f64, _m_m: f64) -> bool {
+        m_p == 0.0 || m_n == 0.0 || m_c == 0.0
     }
 
     /// Identifies which motor(s) have zero score (veto triggers).
     /// 
     /// # Zero Ontológico (v0.8.5)
     /// Score EXATAMENTE 0.0 dispara veto absoluto.
-    pub fn veto_sources(m_p: f64, m_n: f64, m_c: f64, m_m: f64) -> Vec<&'static str> {
+    pub fn veto_sources(m_p: f64, m_n: f64, m_c: f64, _m_m: f64) -> Vec<&'static str> {
         let mut sources = Vec::new();
         if m_p == 0.0 {
             sources.push("Praxeological");
@@ -266,9 +318,6 @@ impl CraftPerformance {
         }
         if m_c == 0.0 {
             sources.push("Chaotic");
-        }
-        if m_m == 0.0 {
-            sources.push("Meristic");
         }
         sources
     }
@@ -532,8 +581,8 @@ mod tests {
         let scores = MotorScoreSet::new(0.8, 0.7, 0.9, 0.6);
         let cp = scores.cp_value();
 
-        // CP = 0.8 × 0.7 × 0.9 × 0.6 = 0.3024
-        assert!((cp - 0.3024).abs() < 1e-10);
+        // CP(h) = (0.8 × 0.7 × 0.9) × (0.85 + 0.15 × 0.6) = 0.504 × 0.94 = 0.47376
+        assert!((cp - 0.47376).abs() < 1e-10);
 
         let (weakest, value) = scores.weakest_motor();
         assert_eq!(weakest, "Meristic");
@@ -578,5 +627,45 @@ mod tests {
         assert!(result.valid);
         assert!(!result.vetoed);
         assert!(!result.was_clamped);
+    }
+
+    #[test]
+    fn test_meristic_is_consultative() {
+        // Book, F47 and Prop. 7.1: M_M = 0 lowers CP to (1 − ρ) CP_del, it does not veto.
+        let cp_del = 0.9 * 0.8 * 0.7;
+        match CraftPerformance::calculate(0.9, 0.8, 0.7, 0.0) {
+            CpResult::Valid { value, .. } => assert!((value - 0.85 * cp_del).abs() < 1e-12),
+            other => panic!("expected Valid, got {:?}", other),
+        }
+        let full = CraftPerformance::calculate_value(0.9, 0.8, 0.7, 1.0);
+        assert!((full - cp_del).abs() < 1e-12);
+        // Book example: ρ = 0.3, CP_del = 0.6, M_M = 0 gives 0.42
+        let v = CraftPerformance::calculate_with_rho(1.0, 0.6, 1.0, 0.0, 0.3);
+        assert!(matches!(v, CpResult::Valid { value, .. } if (value - 0.42).abs() < 1e-12));
+    }
+
+    #[test]
+    fn test_deliberative_veto_still_absolute() {
+        for (p, n, c) in [(0.0, 0.5, 0.5), (0.5, 0.0, 0.5), (0.5, 0.5, 0.0)] {
+            assert!(matches!(CraftPerformance::calculate(p, n, c, 1.0), CpResult::Vetoed { .. }));
+        }
+    }
+
+    #[test]
+    fn test_invalid_rho() {
+        assert!(matches!(
+            CraftPerformance::calculate_with_rho(0.5, 0.5, 0.5, 0.5, 1.5),
+            CpResult::Invalid { .. }
+        ));
+    }
+
+    #[test]
+    fn test_g3_decision() {
+        // Book, Prop. 2.6: ideal scenario CP_del = 0.92 × 0.88 × 0.85 = 0.688, G₃ = 0.883
+        assert_eq!(CraftPerformance::decide(0.92 * 0.88 * 0.85), Decision::Approve);
+        assert_eq!(CraftPerformance::decide(0.85_f64.powi(3)), Decision::Approve);
+        assert_eq!(CraftPerformance::decide(0.6139), Decision::Review);
+        assert_eq!(CraftPerformance::decide(0.216), Decision::Review);
+        assert_eq!(CraftPerformance::decide(0.165), Decision::Reject);
     }
 }

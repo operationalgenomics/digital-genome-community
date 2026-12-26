@@ -281,6 +281,7 @@ impl ChaosMotor {
         perturbed: &[Vec<f64>],
         delta_0: f64,
         dt: f64,
+        saturation: Option<f64>,
     ) -> (f64, Vec<f64>) {
         let n = reference.len();
         if n < 2 {
@@ -302,6 +303,15 @@ impl ChaosMotor {
             let d_prev = divergences[i - 1];
             let d_curr = divergences[i];
 
+            // Book, F25/F26: ‖δ(t)‖ ≈ ‖δ₀‖ e^{λt} only holds while the separation
+            // is small. When an explicit tolerance ε is given, steps that start
+            // above ε are outside the linear regime and are left out, so a
+            // saturated separation does not drag λ toward zero.
+            if let Some(eps) = saturation {
+                if d_prev > eps {
+                    break;
+                }
+            }
             if d_prev > 0.0 && d_curr > 0.0 {
                 // Local divergence rate: λ_i = (1/dt) × ln(d_curr / d_prev)
                 let lambda_i = (d_curr / d_prev).ln() / dt;
@@ -432,6 +442,7 @@ impl CognitiveMotor for ChaosMotor {
             &input.perturbed_trajectory,
             input.delta_0,
             input.dt,
+            input.epsilon_tolerance,
         );
 
         // Calculate predictability horizon
@@ -683,5 +694,43 @@ mod tests {
         assert!(output.valid);
         assert!(output.score >= 0.0);
         assert!(output.score <= 1.0);
+    }
+
+    fn logistic_pair(n: usize, x0: f64, d0: f64) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+        let (mut x, mut y) = (x0, x0 + d0);
+        let (mut r, mut p) = (vec![vec![x]], vec![vec![y]]);
+        for _ in 1..n {
+            x = 4.0 * x * (1.0 - x);
+            y = 4.0 * y * (1.0 - y);
+            r.push(vec![x]);
+            p.push(vec![y]);
+        }
+        (r, p)
+    }
+
+    #[test]
+    fn test_logistic_map_lambda_with_tolerance() {
+        // Book, F25/F26: logistic map r = 4 has λ = ln 2. With ε = 1e-2 only the
+        // linear regime enters, so long series no longer drag λ toward zero.
+        // Averaged over starting points, as λ_T depends on the start (F26).
+        let motor = ChaosMotor::new();
+        for n in [60, 200] {
+            let mut sum = 0.0;
+            let starts = 200;
+            for k in 0..starts {
+                let x0 = 0.05 + 0.9 * (k as f64 + 0.5) / starts as f64;
+                let (r, p) = logistic_pair(n, x0, 1e-10);
+                let out = motor.evaluate(&ChaosInput {
+                    reference_trajectory: r,
+                    perturbed_trajectory: p,
+                    delta_0: 1e-10,
+                    dt: 1.0,
+                    epsilon_tolerance: Some(1e-2),
+                });
+                sum += out.trajectory_divergence_rate;
+            }
+            let lambda = sum / starts as f64;
+            assert!((lambda - std::f64::consts::LN_2).abs() < 0.05, "n = {}: λ = {}", n, lambda);
+        }
     }
 }

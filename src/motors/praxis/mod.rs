@@ -135,9 +135,10 @@ impl PraxisMotor {
             return 0.0;
         }
 
-        // Cosine similarity ∈ [-1, 1], normalize to [0, 1]
+        // Cosine similarity ∈ [-1, 1], clipped to [0, 1] (book, F15 corrected and F20):
+        // opposite or orthogonal vectors have no coherence.
         let cosine = dot_product / (norm_context * norm_centroid);
-        (cosine + 1.0) / 2.0
+        cosine.max(0.0)
     }
 
     /// Calculates adequacy: inverse sigmoid of divergence magnitude.
@@ -261,8 +262,29 @@ mod tests {
 
         let output = motor.evaluate(&input);
 
-        // Orthogonal = cosine 0 = normalized to 0.5
-        assert!((output.phi_coherence - 0.5).abs() < 1e-10);
+        // Orthogonal = cosine 0 = no coherence (book, F15 corrected: max(0, cos))
+        assert!(output.phi_coherence.abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_opposite_and_aligned_vectors() {
+        let motor = PraxisMotor::new();
+        let mk = |ctx: Vec<f64>| PraxisInput {
+            proposed: vec!["a".to_string()],
+            necessary: vec!["a".to_string()],
+            context_vector: ctx,
+            history_centroid: vec![1.0, 1.0],
+        };
+        assert!(motor.evaluate(&mk(vec![-1.0, -1.0])).phi_coherence.abs() < 1e-12);
+        assert!((motor.evaluate(&mk(vec![2.0, 2.0])).phi_coherence - 1.0).abs() < 1e-12);
+        // cos = 0.6 stays 0.6
+        let input = PraxisInput {
+            proposed: vec!["a".to_string()],
+            necessary: vec!["a".to_string()],
+            context_vector: vec![0.6, 0.8],
+            history_centroid: vec![1.0, 0.0],
+        };
+        assert!((motor.evaluate(&input).phi_coherence - 0.6).abs() < 1e-12);
     }
 
     #[test]

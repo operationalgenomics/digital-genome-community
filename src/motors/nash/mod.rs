@@ -467,6 +467,54 @@ impl NashMotor {
 
     /// Calculates equilibrium quality from epsilon vector.
     /// η_eq = 1 / (1 + d̄)
+    /// η_eq by the book's Def. 6.1: R_i = max u_i − min u_i,
+    /// d̄ = (1/n) Σ ε_i / R_i ∈ [0, 1], η_eq = 1 − d̄.
+    ///
+    /// Deviation gains are computed exactly in f64 (probabilities = strategy /
+    /// scale), so small gains are not truncated to zero, and η_eq does not change
+    /// when payoffs change unit or origin (Props. 6.2 and 6.3). A player with a
+    /// constant payoff (R_i = 0) cannot gain by deviating and contributes 0.
+    fn calculate_eta_def_6_1(
+        payoffs: &[Vec<i64>],
+        action_sizes: &[usize],
+        strategies: &[Vec<u64>],
+        scale: u64,
+    ) -> f64 {
+        let n = action_sizes.len();
+        if n == 0 {
+            return 1.0;
+        }
+        let total = Self::total_profiles(action_sizes);
+        let probs: Vec<Vec<f64>> = strategies
+            .iter()
+            .map(|s| s.iter().map(|&x| x as f64 / scale as f64).collect())
+            .collect();
+        let mut d_sum = 0.0;
+        for i in 0..n {
+            let u = &payoffs[i];
+            let r_i = (*u.iter().max().unwrap_or(&0) - *u.iter().min().unwrap_or(&0)) as f64;
+            if r_i <= 0.0 {
+                continue;
+            }
+            let mut current = 0.0;
+            let mut by_action = vec![0.0; action_sizes[i]];
+            for idx in 0..total {
+                let profile = Self::index_to_profile(action_sizes, idx);
+                let others: f64 = (0..n).filter(|&j| j != i).map(|j| probs[j][profile[j]]).product();
+                let value = u[idx] as f64;
+                current += others * probs[i][profile[i]] * value;
+                by_action[profile[i]] += others * value;
+            }
+            let best = by_action.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            d_sum += (best - current).max(0.0) / r_i;
+        }
+        1.0 - d_sum / n as f64
+    }
+
+    /// Legacy η_eq (F37/F38 as originally written): normalised by U_max and
+    /// η = 1/(1 + d̄). Kept for comparison; not used in the score, because it is
+    /// at least 1/3 for any game and changes with the payoff origin.
+    #[allow(dead_code)]
     fn calculate_eta_equilibrium(epsilon: &[u64], u_max: u64) -> f64 {
         if epsilon.is_empty() || u_max == 0 {
             return 1.0;
@@ -512,17 +560,14 @@ impl CognitiveMotor for NashMotor {
             input.scale,
         );
 
-        // Find maximum payoff magnitude for normalization
-        let u_max = input
-            .payoffs
-            .iter()
-            .flat_map(|p| p.iter())
-            .map(|&x| x.unsigned_abs())
-            .max()
-            .unwrap_or(1);
-
-        // Calculate equilibrium quality
-        let eta_equilibrium = Self::calculate_eta_equilibrium(&epsilon_vector, u_max);
+        // Equilibrium quality by the book's Def. 6.1: each player's exact deviation
+        // gain, in floating point, divided by that player's payoff range.
+        let eta_equilibrium = Self::calculate_eta_def_6_1(
+            &input.payoffs,
+            &input.action_sizes,
+            &input.strategies,
+            input.scale,
+        );
 
         NashOutput::valid(epsilon_vector, eta_equilibrium)
     }
@@ -693,5 +738,49 @@ mod tests {
         assert!(output.valid);
         assert!(output.score >= 0.0);
         assert!(output.score <= 1.0);
+    }
+
+    fn factory_supplier(offset: i64, mult: i64, strategies: Vec<Vec<u64>>, scale: u64) -> NashInput {
+        // Book, Cap. 6: (Factory, Supplier) = Trust/Stock × Comply/Delay
+        // (8,7) (2,9) / (6,5) (5,4)
+        let a = [8, 2, 6, 5];
+        let b = [7, 9, 5, 4];
+        NashInput {
+            num_players: 2,
+            action_sizes: vec![2, 2],
+            payoffs: vec![
+                a.iter().map(|x| mult * x + offset).collect(),
+                b.iter().map(|x| mult * x + offset).collect(),
+            ],
+            strategies,
+            scale,
+        }
+    }
+
+    #[test]
+    fn test_def_6_1_book_example() {
+        // (Trust, Comply): supplier gains 2 by delaying, R_S = 5, so d̄ = 0.2, η = 0.8
+        let out = NashMotor::new().evaluate(&factory_supplier(0, 1, vec![vec![1, 0], vec![1, 0]], 1));
+        assert!((out.eta_equilibrium - 0.8).abs() < 1e-12);
+        assert_eq!(out.epsilon_vector, vec![0, 2]);
+    }
+
+    #[test]
+    fn test_def_6_1_affine_invariance() {
+        // Props. 6.2 and 6.3: unit and origin of the payoffs do not change η
+        let base = NashMotor::new().evaluate(&factory_supplier(0, 1, vec![vec![1, 0], vec![1, 0]], 1));
+        let moved = NashMotor::new().evaluate(&factory_supplier(100, 10, vec![vec![1, 0], vec![1, 0]], 1));
+        assert!((base.eta_equilibrium - moved.eta_equilibrium).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_mixed_equilibrium_is_exact() {
+        // F39: (1/3 Trust, 3/5 Comply) is the only equilibrium, η = 1
+        let out = NashMotor::new().evaluate(&factory_supplier(0, 1, vec![vec![5, 10], vec![9, 6]], 15));
+        assert!((out.eta_equilibrium - 1.0).abs() < 1e-12);
+        // Rounded to 0.333 the profile is no longer an equilibrium: the supplier
+        // gains 0.0004 by deviating, which η now sees (d̄ = 0.0004 / 5 / 2)
+        let out = NashMotor::new().evaluate(&factory_supplier(0, 1, vec![vec![333, 667], vec![600, 400]], 1000));
+        assert!((out.eta_equilibrium - (1.0 - 0.0004 / 5.0 / 2.0)).abs() < 1e-9);
     }
 }
