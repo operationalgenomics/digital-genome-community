@@ -185,9 +185,10 @@ mod tests {
     use crate::hierarchy::{ActionSequence, MotorScores};
 
     fn create_test_dna(cp: f64) -> GoldenDna {
-        // Create scores that multiply to cp
-        let score = cp.powf(0.25);
-        let scores = MotorScores::new(score, score, score, score);
+        // Deliberative scores that multiply to cp, with M_M = 1 so the
+        // consultative factor (1 − ρ) + ρ M_M is 1 (book, Def. 1.11).
+        let score = cp.cbrt();
+        let scores = MotorScores::new(score, score, score, 1.0);
         GoldenDna::primordial(ActionSequence::new(), scores)
     }
 
