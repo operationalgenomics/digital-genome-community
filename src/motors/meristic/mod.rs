@@ -152,7 +152,7 @@ pub struct MeristicOutput {
     /// Non-binding proposals (appendix).
     pub proposals: Vec<MeristicProposal>,
 
-    /// Final motor score: M_M = blend of novelty and coherence.
+    /// Final motor score: M_M = novelty × coherence (book, Cap. 7.5).
     pub score: f64,
 
     /// Whether the final score was clamped to [0, 1].
@@ -359,14 +359,15 @@ impl MeristicMotor {
 
     /// Calculates the final M_M score.
     ///
-    /// Formula: M_M = (1 - w) × coherence + w × novelty
-    /// where w is the novelty weight.
-    /// Non-compensatory score (book, Teor. 2.5 and F106 corrected): the weighted
-    /// product coherence^(1−w) × novelty^w. A zero factor gives a zero score, and
-    /// no factor can buy back another. Coverage is reported but does not enter
-    /// the score, because the book gives it no role in M_M.
-    fn calculate_score(novelty: f64, coherence: f64, _coverage: f64, weight: f64) -> f64 {
-        coherence.max(0.0).powf(1.0 - weight) * novelty.max(0.0).powf(weight)
+    /// Book, Cap. 7.5 (F45 corrected): M_M is the product of its subscores,
+    /// μ_nov × μ_coh × μ_util. The Community motor computes novelty and
+    /// coherence; utility needs the expected ΔCP of the hypothesis, which is
+    /// not available here, so it enters as 1. No weight between novelty and
+    /// coherence: the book gives none. `novelty_weight` is still validated and
+    /// reported for compatibility, but it does not change the score. Coverage
+    /// is reported and does not enter the score either.
+    fn calculate_score(novelty: f64, coherence: f64, _coverage: f64, _weight: f64) -> f64 {
+        novelty.max(0.0) * coherence.max(0.0)
     }
 }
 
@@ -643,11 +644,11 @@ mod tests {
     }
 
     #[test]
-    fn test_novelty_weight_effect() {
+    fn test_score_is_product_of_subscores() {
         let motor = MeristicMotor::new();
 
         // Coherence with the domain is cos 45° ≈ 0.707, novelty against an
-        // orthogonal history is 1, so the weight changes the score.
+        // orthogonal history is 1: M_M = 1 × 0.707 (book, Cap. 7.5, F45 corrected).
         let mut domain = BTreeMap::new();
         domain.insert("a".to_string(), 1.0);
         domain.insert("b".to_string(), 1.0);
@@ -659,16 +660,19 @@ mod tests {
             novelty_weight: 0.0,
         };
 
-        let mut high_novelty_input = base_input.clone();
-        high_novelty_input.novelty_weight = 1.0;
+        let mut other_weight = base_input.clone();
+        other_weight.novelty_weight = 1.0;
 
-        let output_low = motor.evaluate(&base_input);
-        let output_high = motor.evaluate(&high_novelty_input);
+        let out_a = motor.evaluate(&base_input);
+        let out_b = motor.evaluate(&other_weight);
 
-        // Different weights should produce different scores
-        assert!((output_low.score - output_high.score).abs() > 0.01);
-        assert!(!output_low.novelty_weight_adjusted);
-        assert!(!output_high.novelty_weight_adjusted);
+        let expected = out_a.novelty_score * out_a.coherence_potential;
+        assert!((out_a.score - expected).abs() < 1e-12);
+        assert!((out_a.score - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-9);
+        // The weight has no role in the score.
+        assert!((out_a.score - out_b.score).abs() < 1e-12);
+        assert!(!out_a.novelty_weight_adjusted);
+        assert!(!out_b.novelty_weight_adjusted);
     }
 
     #[test]

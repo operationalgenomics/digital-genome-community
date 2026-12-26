@@ -40,7 +40,7 @@
 //! 2025-01-02 - Carlos Eduardo Favini - Canonical veto threshold
 //! 2025-01-02 - Carlos Eduardo Favini - Added was_clamped signaling (v0.2.0)
 //! 2025-01-02 - Carlos Eduardo Favini - Formal VETO_THRESHOLD documentation (v0.2.0)
-//! 2026-12-26 - Aligned with the book: Defs. 1.10/1.11, consultative M_M, G₃ decision
+//! 2026-12-26 - Aligned with the book: Defs. 1.10/1.11, consultative M_M (decision thresholds stay with the caller)
 //! --------------------------
 
 use serde::{Deserialize, Serialize};
@@ -61,23 +61,6 @@ pub const VETO_THRESHOLD: f64 = 0.0;
 /// Default weight ρ of the consultative Meristic motor in CP(h) (book, Cap. 7.5:
 /// 15% as the working value, 30% as the maximum).
 pub const RHO_DEFAULT: f64 = 0.15;
-
-/// G₃ threshold for approval (book, Prop. 2.6, proposed default).
-pub const G3_APPROVE: f64 = 0.85;
-
-/// G₃ threshold below which the action is rejected (book, Prop. 2.6, proposed default).
-pub const G3_REVIEW: f64 = 0.60;
-
-/// Decision taken from CP_del on the G₃ scale.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Decision {
-    /// G₃ ≥ 0.85.
-    Approve,
-    /// 0.60 ≤ G₃ < 0.85.
-    Review,
-    /// G₃ < 0.60.
-    Reject,
-}
 
 /// Craft Performance (CP) calculator.
 ///
@@ -257,20 +240,6 @@ impl CraftPerformance {
             value: final_cp,
             was_clamped: needs_clamping,
             unclamped_value: if needs_clamping { Some(cp) } else { None },
-        }
-    }
-
-    /// Approval decision on the scale of the three deliberative motors
-    /// (Prop. 2.6 of the book, proposed default): G₃ = CP_del^(1/3).
-    /// G₃ ≥ 0.85 approves, 0.60 ≤ G₃ < 0.85 goes to review, below rejects.
-    pub fn decide(cp_del: f64) -> Decision {
-        let g3 = cp_del.max(0.0).cbrt();
-        if g3 >= G3_APPROVE {
-            Decision::Approve
-        } else if g3 >= G3_REVIEW {
-            Decision::Review
-        } else {
-            Decision::Reject
         }
     }
 
@@ -657,15 +626,5 @@ mod tests {
             CraftPerformance::calculate_with_rho(0.5, 0.5, 0.5, 0.5, 1.5),
             CpResult::Invalid { .. }
         ));
-    }
-
-    #[test]
-    fn test_g3_decision() {
-        // Book, Prop. 2.6: ideal scenario CP_del = 0.92 × 0.88 × 0.85 = 0.688, G₃ = 0.883
-        assert_eq!(CraftPerformance::decide(0.92 * 0.88 * 0.85), Decision::Approve);
-        assert_eq!(CraftPerformance::decide(0.85_f64.powi(3)), Decision::Approve);
-        assert_eq!(CraftPerformance::decide(0.6139), Decision::Review);
-        assert_eq!(CraftPerformance::decide(0.216), Decision::Review);
-        assert_eq!(CraftPerformance::decide(0.165), Decision::Reject);
     }
 }
